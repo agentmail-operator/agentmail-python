@@ -118,7 +118,36 @@ def _retry_timeout(response: httpx.Response, retries: int) -> float:
     return _add_symmetric_jitter(backoff)
 
 
-def _should_retry(response: httpx.Response) -> bool:
+def _is_send(method: str, headers: typing.Optional[typing.Dict[str, typing.Any]]) -> bool:
+    # Generated send/reply/reply-all/forward/draft-send methods declare this slot,
+    # including when no key was supplied. The calendar DELETE slot is unrelated.
+    return method.upper() == "POST" and any(name.lower() == "idempotency-key" for name in (headers or {}))
+
+
+def _merge_request_headers(
+    base: typing.Dict[str, str],
+    endpoint: typing.Optional[typing.Dict[str, typing.Any]],
+    request_options: typing.Optional[RequestOptions],
+) -> typing.Dict[str, typing.Any]:
+    # Header names are case-insensitive. Omitted endpoint values are placeholders;
+    # explicit None in additional_headers removes an inherited SDK header.
+    merged = {name.lower(): value for name, value in base.items() if value is not None}
+    merged.update({name.lower(): value for name, value in (endpoint or {}).items() if value is not None})
+    overrides = (request_options.get("additional_headers") or {}) if request_options is not None else {}
+    for name, value in overrides.items():
+        if value is None:
+            merged.pop(name.lower(), None)
+        else:
+            merged[name.lower()] = value
+    return jsonable_encoder(merged)
+
+
+def _should_retry(response: httpx.Response, *, is_send: bool = False) -> bool:
+    if is_send and not response.request.headers.get("idempotency-key", "").strip():
+        # Classify the request that was actually sent, including httpx defaults
+        # and request hooks. Ambiguous responses cannot safely repeat a keyless send.
+        # Preserve the existing PR's exception for pre-processing rate limits.
+        return response.status_code == 429
     retryable_400s = [429, 408, 409]
     return response.status_code >= 500 or response.status_code in retryable_400s
 
@@ -345,15 +374,7 @@ class HttpClient:
         )
 
         _request_url = _build_url(base_url, path)
-        _request_headers = jsonable_encoder(
-            remove_none_from_dict(
-                {
-                    **self.base_headers(),
-                    **(headers if headers is not None else {}),
-                    **(request_options.get("additional_headers", {}) or {} if request_options is not None else {}),
-                }
-            )
-        )
+        _request_headers = _merge_request_headers(self.base_headers(), headers, request_options)
 
         if self.logger.is_debug():
             self.logger.debug(
@@ -377,7 +398,7 @@ class HttpClient:
         )
 
         max_retries: int = request_options.get("max_retries", 2) if request_options is not None else 2
-        if _should_retry(response=response):
+        if _should_retry(response=response, is_send=_is_send(method, headers)):
             if retries < max_retries:
                 time.sleep(_retry_timeout(response=response, retries=retries))
                 return self.request(
@@ -608,15 +629,7 @@ class AsyncHttpClient:
         )
 
         _request_url = _build_url(base_url, path)
-        _request_headers = jsonable_encoder(
-            remove_none_from_dict(
-                {
-                    **_headers,
-                    **(headers if headers is not None else {}),
-                    **(request_options.get("additional_headers", {}) or {} if request_options is not None else {}),
-                }
-            )
-        )
+        _request_headers = _merge_request_headers(_headers, headers, request_options)
 
         if self.logger.is_debug():
             self.logger.debug(
@@ -640,7 +653,7 @@ class AsyncHttpClient:
         )
 
         max_retries: int = request_options.get("max_retries", 2) if request_options is not None else 2
-        if _should_retry(response=response):
+        if _should_retry(response=response, is_send=_is_send(method, headers)):
             if retries < max_retries:
                 await asyncio.sleep(_retry_timeout(response=response, retries=retries))
                 return await self.request(
