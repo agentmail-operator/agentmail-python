@@ -8,3 +8,9 @@ tests/utils/test_query_encoding.py
 
 # Generated releases must retain the security checks run by that workflow.
 tests/test_security_requirements.py
+
+# Keep region inference and its offline regressions across generated releases.
+src/agentmail/client.py
+tests/custom/test_region_routing.py
+# Local filesystem generation emits package files directly at its output root.
+client.py
